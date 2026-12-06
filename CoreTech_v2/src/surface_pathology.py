@@ -199,23 +199,42 @@ def predict_flagship_pathology(pil_img: Image.Image) -> Tuple[List[Dict[str, Any
         return [], 0.0
 
 
-def analyze_masked_surface_stress(pil_crop: Image.Image, mask_crop: Optional[np.ndarray]) -> Dict[str, Any]:
+def analyze_masked_surface_stress(
+    pil_crop: Image.Image,
+    mask_crop: Optional[np.ndarray],
+    visual_priors: Optional[Dict[str, bool]] = None
+) -> Dict[str, Any]:
     """
     Computes quantitative surface hydration, turgor/wrinkling texture, chlorosis, and sunscald
     STRICTLY inside Stage 1B segmented plant mask M* (zero pot/soil/table contamination!).
+    Applies visual prior protection for colorful foliage (Aglaonema, Calathea, Coleus, etc.).
     """
+    visual_priors = visual_priors or {}
+    is_colorful_foliage = bool(visual_priors.get("is_colorful_foliage", False))
+
     rgb = np.array(pil_crop.convert("RGB"))
     h, w, _ = rgb.shape
-    m = mask_crop.astype(bool) if mask_crop is not None else np.ones((h, w), dtype=bool)
-    fg_pixels = int(np.count_nonzero(m))
-    if fg_pixels < 100:
-        m = np.ones((h, w), dtype=bool)
-        fg_pixels = h * w
+    if mask_crop is not None:
+        m = mask_crop.astype(bool)
+        fg_pixels = int(np.count_nonzero(m))
+    else:
+        m = None
+        fg_pixels = 0
+    used_fallback_roi = False
+    if mask_crop is None or fg_pixels < 100 or fg_pixels < int(0.04 * h * w) or fg_pixels == (h * w):
+        # Fall back to central 60% ROI of loose_plant_crop when Stage 1B segmentation drops brown leaves
+        roi_y1 = int(h * 0.20)
+        roi_y2 = int(h * 0.80)
+        roi_x1 = int(w * 0.20)
+        roi_x2 = int(w * 0.80)
+        m = np.zeros((h, w), dtype=bool)
+        m[roi_y1:roi_y2, roi_x1:roi_x2] = True
+        fg_pixels = int(np.count_nonzero(m))
+        used_fallback_roi = True
 
-    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_RGB2HSV)
-    lab = cv2.cvtColor(bgr, cv2.COLOR_RGB2LAB)
-    gray = cv2.cvtColor(bgr, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
 
     a_ch = lab[:, :, 1][m]
     b_ch = lab[:, :, 2][m]
@@ -225,7 +244,24 @@ def analyze_masked_surface_stress(pil_crop: Image.Image, mask_crop: Optional[np.
 
     chlorophyll_vigor = round(float(np.mean(a_ch < 123) * 100.0), 1)
     yellow_pct = round(float(np.mean((h_ch >= 18) & (h_ch <= 38) & (s_ch > 40) & (b_ch > 136)) * 100.0), 1)
-    crispy_brown_pct = round(float(np.mean(((h_ch >= 5) & (h_ch <= 22) & (s_ch >= 28) & (v_ch <= 170)) | ((h_ch >= 5) & (h_ch <= 26) & (s_ch >= 25) & (v_ch <= 180) & (b_ch > 128) & (a_ch >= 124))) * 100.0), 1)
+
+    # 1. Living Pigment Check (Green Chlorophyll OR High-Saturation Colorful Foliage)
+    is_green_chlorophyll = (((h_ch >= 22) & (h_ch <= 95) & (s_ch >= 25) & (v_ch >= 25)) | (a_ch < 123))
+    is_colorful_pigment = (((h_ch <= 6) | (h_ch >= 150)) & (s_ch >= 90) & (v_ch >= 35) & (a_ch >= 132))
+    is_living_pigment = is_green_chlorophyll | is_colorful_pigment
+    living_pigment_pct = round(float(np.mean(is_living_pigment) * 100.0), 1) if fg_pixels > 0 else 0.0
+
+    # 2. Straw / Brown Desiccation Dominance (H: 8-32, S: 15-140, V: 40-235 in OpenCV HSV)
+    is_dead_straw_brown = (h_ch >= 8) & (h_ch <= 32) & (s_ch >= 15) & (s_ch <= 140) & (v_ch >= 40) & (v_ch <= 235)
+    dead_straw_brown_pct = round(float(np.mean(is_dead_straw_brown) * 100.0), 1) if fg_pixels > 0 else 0.0
+
+    # Brown necrotic mask: In colorful foliage (e.g. red Aglaonema), high-saturation red/crimson pixels
+    # have hue overlapping brown (5-22) and positive a*. Exclude high-saturation pixels (S >= 90)
+    # so healthy red pigmentation is never counted as crispy brown necrotic margins.
+    is_brown_pixel = (((h_ch >= 5) & (h_ch <= 22) & (s_ch >= 28) & (v_ch <= 170)) | ((h_ch >= 5) & (h_ch <= 26) & (s_ch >= 25) & (v_ch <= 180) & (b_ch > 128) & (a_ch >= 124)))
+    if is_colorful_foliage:
+        is_brown_pixel = is_brown_pixel & (s_ch < 90)
+    crispy_brown_pct = round(float(np.mean(is_brown_pixel) * 100.0), 1)
     bleached_pct = round(float(np.mean((s_ch < 35) & (v_ch > 185)) * 100.0), 1)
 
     # Surface wrinkling / shriveling texture index
@@ -259,21 +295,26 @@ def analyze_masked_surface_stress(pil_crop: Image.Image, mask_crop: Optional[np.
             has_compact_rust_pustules = True
 
     # Hydration stress evaluation:
-    # Requires genuine cellular turgor loss (desaturation + wrinkling), wild margin curling, or dry margin necrosis.
-    is_underwatered = bool(
-        (mean_sat < 36.0 and wrinkle_index >= 100.0) or
-        (mean_sat < 38.0 and wrinkle_index >= 150.0) or
-        (crispy_brown_pct >= 4.5 and mean_sat < 38.0 and wrinkle_index >= 30.0) or
-        (crispy_brown_pct >= 8.0) or
-        (tortuosity >= 4.0 and wrinkle_index >= 40.0) or
-        (crispy_brown_pct >= 3.0 and mean_sat < 34.0 and wrinkle_index >= 40.0)
-    )
-    severe_underwatering = bool(
-        (crispy_brown_pct >= 8.0 and wrinkle_index >= 40.0) or
-        (crispy_brown_pct >= 12.0) or
-        (mean_sat < 34.0 and wrinkle_index >= 180.0) or
-        (tortuosity >= 5.0 and wrinkle_index >= 60.0 and mean_sat < 38.0)
-    )
+    # Colorful foliage requires BOTH severe curling (tortuosity >= 4.5) AND low saturation (mean_sat < 35%)
+    # before triggering dehydration. Standard foliage requires turgor loss, curling, or dry margins.
+    if is_colorful_foliage:
+        is_underwatered = bool(tortuosity >= 4.5 and mean_sat < 35.0)
+        severe_underwatering = bool(tortuosity >= 5.5 and mean_sat < 30.0)
+    else:
+        is_underwatered = bool(
+            (mean_sat < 36.0 and wrinkle_index >= 100.0) or
+            (mean_sat < 38.0 and wrinkle_index >= 150.0) or
+            (crispy_brown_pct >= 4.5 and mean_sat < 38.0 and wrinkle_index >= 30.0) or
+            (crispy_brown_pct >= 8.0) or
+            (tortuosity >= 4.0 and wrinkle_index >= 40.0) or
+            (crispy_brown_pct >= 3.0 and mean_sat < 34.0 and wrinkle_index >= 40.0)
+        )
+        severe_underwatering = bool(
+            (crispy_brown_pct >= 8.0 and wrinkle_index >= 40.0) or
+            (crispy_brown_pct >= 12.0) or
+            (mean_sat < 34.0 and wrinkle_index >= 180.0) or
+            (tortuosity >= 5.0 and wrinkle_index >= 60.0 and mean_sat < 38.0)
+        )
 
     hydration_dict = {
         "is_underwatered": is_underwatered,
@@ -282,6 +323,9 @@ def analyze_masked_surface_stress(pil_crop: Image.Image, mask_crop: Optional[np.
         "surface_wrinkle_index": wrinkle_index,
         "mean_saturation_pct": mean_sat,
         "contour_tortuosity": tortuosity,
+        "living_pigment_pct": living_pigment_pct,
+        "dead_straw_brown_pct": dead_straw_brown_pct,
+        "used_fallback_roi": used_fallback_roi,
     }
 
     return {
@@ -293,6 +337,11 @@ def analyze_masked_surface_stress(pil_crop: Image.Image, mask_crop: Optional[np.
         "mean_saturation_pct": mean_sat,
         "contour_tortuosity": tortuosity,
         "hydration_stress": hydration_dict,
+        "vitality_metrics": {
+            "living_pigment_pct": living_pigment_pct,
+            "dead_straw_brown_pct": dead_straw_brown_pct,
+            "used_fallback_roi": used_fallback_roi,
+        },
         "chlorosis_score": yellow_pct,
         "necrosis_score": crispy_brown_pct,
         "has_compact_rust_pustules": has_compact_rust_pustules,
@@ -574,6 +623,11 @@ def detect_optical_foliar_holes(
     Correctly filters out natural fenestrations (Monstera) and spaces between
     leaflets in multi-blade / palm / strap-leaf / peltate species.
     """
+    # EXPLICIT RULE: Completely disable legacy optical hole heuristic whenever
+    # custom 6-class YOLO11 symptom weights are configured/loaded.
+    if get_symptom_weights_path() is not None:
+        return []
+
     visual_priors = visual_priors or {}
     if visual_priors.get("is_fenestrated", False) or visual_priors.get("is_variegated", False) or visual_priors.get("is_colorful_foliage", False):
         return []
@@ -693,6 +747,376 @@ def detect_optical_foliar_holes(
 
     valid_holes.sort(key=lambda x: x["area"], reverse=True)
     return valid_holes
+
+
+def get_spatial_location_phrase(bboxes: List[List[int]], img_w: int, img_h: int) -> str:
+    """
+    Converts bounding-box coordinates into human-readable foliar location phrases:
+    e.g. 'upper-left foliage', 'lower-right leaf margin', 'central canopy', 'across multiple leaves'.
+    """
+    if not bboxes or img_w <= 0 or img_h <= 0:
+        return "foliar surface"
+
+    centers = []
+    for box in bboxes:
+        x1, y1, x2, y2 = box[:4]
+        cx = (x1 + x2) / 2.0 / img_w
+        cy = (y1 + y2) / 2.0 / img_h
+        centers.append((cx, cy))
+
+    if len(centers) >= 3:
+        xs = [c[0] for c in centers]
+        ys = [c[1] for c in centers]
+        if (max(xs) - min(xs) > 0.40) or (max(ys) - min(ys) > 0.40):
+            return "across multiple leaves"
+
+    avg_cx = sum(c[0] for c in centers) / len(centers)
+    avg_cy = sum(c[1] for c in centers) / len(centers)
+
+    if 0.35 <= avg_cx <= 0.65 and 0.35 <= avg_cy <= 0.65:
+        return "central canopy"
+
+    v_pos = "upper" if avg_cy < 0.45 else ("lower" if avg_cy > 0.55 else "mid")
+    h_pos = "left" if avg_cx < 0.45 else ("right" if avg_cx > 0.55 else "center")
+
+    if v_pos == "mid" and h_pos == "center":
+        return "central canopy"
+    if v_pos == "mid":
+        return f"{h_pos} foliage"
+    if h_pos == "center":
+        return f"{v_pos} canopy"
+
+    margin_tag = "leaf margin" if (avg_cx < 0.25 or avg_cx > 0.75 or avg_cy < 0.25 or avg_cy > 0.75) else "leaves"
+    return f"{v_pos}-{h_pos} {margin_tag}"
+
+
+def build_dynamic_diagnostic_commentary(
+    species_name: str,
+    primary_class: str,
+    is_healthy: bool,
+    is_non_viable: bool,
+    is_dehydrated: bool,
+    affected_pct: float,
+    formatted_detections: List[Dict[str, Any]],
+    raw_detections: List[Dict[str, Any]],
+    stress_metrics: Dict[str, Any],
+    visual_priors: Optional[Dict[str, Any]] = None,
+    img_w: int = 400,
+    img_h: int = 400,
+) -> Tuple[str, Dict[str, str]]:
+    """
+    Builds dynamic, evidence-based diagnostic commentary for both top-level diagnosis
+    and each individual diagnostic category ('rust', 'microorganism', 'watering', 'healthy').
+    """
+    visual_priors = visual_priors or {}
+    is_colorful_foliage = bool(visual_priors.get("is_colorful_foliage", False))
+    is_variegated = bool(visual_priors.get("is_variegated", False))
+    is_fuzzy_foliage = bool(visual_priors.get("is_fuzzy_foliage", False))
+    is_succulent = bool(visual_priors.get("is_succulent", False))
+
+    clean_species = species_name.strip() if species_name and species_name not in ("Botanical Specimen", "Unknown") else "plant"
+
+    hyd = stress_metrics.get("hydration_stress", {})
+    vitality = stress_metrics.get("vitality_metrics", {})
+    crispy_brown_pct = float(hyd.get("crispy_brown_pct", stress_metrics.get("dry_necrotic_margin_pct", 0.0)))
+    mean_sat = float(hyd.get("mean_saturation_pct", stress_metrics.get("mean_saturation_pct", 50.0)))
+    tortuosity = float(hyd.get("contour_tortuosity", stress_metrics.get("contour_tortuosity", 1.0)))
+    living_pigment_pct = float(vitality.get("living_pigment_pct", 100.0 if is_healthy else 0.0))
+    dead_straw_brown_pct = float(vitality.get("dead_straw_brown_pct", 0.0))
+
+    # 1. Dark Spots & Necrosis (Category 'rust')
+    dark_boxes = [d for d in formatted_detections if d.get("class") == "dark_spots_necrosis"]
+    if dark_boxes:
+        d_loc = get_spatial_location_phrase([d["bbox"] for d in dark_boxes], img_w, img_h)
+        peak_conf = int(round(max(float(d.get("confidence", 0.0)) for d in dark_boxes) * 100.0))
+        d_count = len(dark_boxes)
+        rust_comment = (
+            f"Detected {d_count} dark necrotic lesion{'s' if d_count != 1 else ''} covering ~{affected_pct:.1f}% of the foliage, "
+            f"concentrated along the {d_loc} (peak confidence {peak_conf}%)."
+        )
+    else:
+        color_note = ""
+        if is_colorful_foliage:
+            color_note = " Natural red, pink, or colorful pigmentation was recognized and excluded from necrotic damage."
+        elif is_variegated:
+            color_note = " Natural variegation markings were verified and excluded from chlorotic or necrotic damage."
+        rust_comment = f"Scanned foliage on your {clean_species} shows 0 necrotic spots or fungal lesions.{color_note}"
+
+    # 2. Powdery Mildew / Surface Pathogens (Category 'microorganism')
+    micro_boxes = [d for d in formatted_detections if d.get("class") in ("white_powdery_residue", "yellowing_chlorosis")]
+    if micro_boxes:
+        m_loc = get_spatial_location_phrase([d["bbox"] for d in micro_boxes], img_w, img_h)
+        peak_m_conf = int(round(max(float(d.get("confidence", 0.0)) for d in micro_boxes) * 100.0))
+        m_count = len(micro_boxes)
+        primary_m_type = "powdery mildew" if any(d.get("class") == "white_powdery_residue" for d in micro_boxes) else "chlorotic"
+        micro_comment = (
+            f"Detected {m_count} {primary_m_type} foliar patch{'es' if m_count != 1 else ''} covering ~{affected_pct:.1f}% of foliar tissue "
+            f"in the {m_loc} (peak confidence {peak_m_conf}%)."
+        )
+    else:
+        morph_note = ""
+        if is_fuzzy_foliage:
+            morph_note = " Natural foliar trichomes (leaf hairs) were verified and excluded from fungal mycelium."
+        elif is_succulent:
+            morph_note = " Protective epicuticular wax (farina) was recognized and excluded from powdery residue."
+        micro_comment = f"No powdery white fungal residue or microbial decay detected across the visible leaf surface.{morph_note}"
+
+    # 3. Dehydration / Water Stress (Category 'watering')
+    if is_non_viable:
+        water_comment = (
+            f"Detected {dead_straw_brown_pct:.1f}% desiccated straw-brown tissue with only {living_pigment_pct:.1f}% living pigment remaining. "
+            f"Cellular vascular tissue appears non-viable."
+        )
+    elif is_dehydrated or primary_class == "Abiotic_Dehydration_Underwatering":
+        water_comment = (
+            f"Detected foliar dehydration stress with {crispy_brown_pct:.1f}% crispy brown margins, "
+            f"{mean_sat:.1f}% color saturation, and curled leaf margins (tortuosity {tortuosity:.1f}). Check soil 2 inches down before watering."
+        )
+    else:
+        water_comment = (
+            f"Your {clean_species} shows firm, well-hydrated leaves with {mean_sat:.1f}% pigment saturation "
+            f"and {crispy_brown_pct:.1f}% crispy margin desiccation."
+        )
+
+    # 4. Overall Healthy Summary
+    yolo_healthy_count = sum(1 for d in raw_detections if d.get("class") == "healthy_leaf")
+    leaf_scope = f"across {yolo_healthy_count} verified leaf regions" if yolo_healthy_count > 0 else "across the verified foliar canopy"
+
+    if is_colorful_foliage:
+        healthy_pigment_note = f" Vibrant red/pink pigmentation ({mean_sat:.1f}% saturation) was recognized as natural foliage color, with {crispy_brown_pct:.1f}% crispy margin desiccation."
+    elif is_variegated:
+        healthy_pigment_note = f" Natural variegation markings ({mean_sat:.1f}% saturation) were verified as healthy tissue, with {crispy_brown_pct:.1f}% crispy margin desiccation."
+    else:
+        healthy_pigment_note = f" Foliar chlorophyll vigor is optimal ({mean_sat:.1f}% saturation) with {crispy_brown_pct:.1f}% crispy margin desiccation."
+
+    healthy_comment = f"Your {clean_species} shows healthy, turgid foliage {leaf_scope}.{healthy_pigment_note}"
+
+    # High-level dynamic summary
+    if is_non_viable:
+        dynamic_summary = (
+            f"Specimen exhibits extreme desiccation and vascular collapse ({dead_straw_brown_pct:.1f}% straw-brown tissue, "
+            f"{living_pigment_pct:.1f}% living pigment). Scratch the stem base to confirm viability."
+        )
+    elif is_dehydrated or primary_class == "Abiotic_Dehydration_Underwatering":
+        dynamic_summary = (
+            f"Your {clean_species} exhibits foliar dehydration stress ({crispy_brown_pct:.1f}% crispy margins, "
+            f"{mean_sat:.1f}% saturation). Check soil moisture 2 inches deep before adding water."
+        )
+    elif is_healthy:
+        dynamic_summary = healthy_comment
+    else:
+        disp_name = SYMPTOM_DISPLAY_MAP.get(primary_class, {}).get("label", primary_class.replace("_", " "))
+        loc_str = get_spatial_location_phrase([d["bbox"] for d in formatted_detections], img_w, img_h)
+        dynamic_summary = (
+            f"Your {clean_species} exhibits active symptoms of {disp_name} covering ~{affected_pct:.1f}% of foliar surface, "
+            f"localized in the {loc_str}. Review targeted treatments below."
+        )
+
+    category_comments = {
+        "rust": rust_comment,
+        "microorganism": micro_comment,
+        "watering": water_comment,
+        "healthy": healthy_comment,
+    }
+
+    return dynamic_summary, category_comments
+
+
+def _bgr_to_base64_jpeg(bgr_img: np.ndarray, quality: int = 78) -> str:
+    """Encodes a BGR OpenCV image into a compact base64 JPEG string."""
+    success, enc = cv2.imencode(".jpg", bgr_img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    if not success:
+        return ""
+    return base64.b64encode(enc.tobytes()).decode("utf-8")
+
+
+def _draw_visual_badge(
+    bgr_img: np.ndarray,
+    text: str,
+    bg_bgr: Tuple[int, int, int],
+    text_bgr: Tuple[int, int, int] = (255, 255, 255),
+    origin: Tuple[int, int] = (12, 12),
+) -> None:
+    """Draws a clean rounded-pill badge on a BGR image."""
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.44
+    thickness = 1
+    (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+    x, y = origin
+    pad_x, pad_y = 8, 5
+    cv2.rectangle(
+        bgr_img,
+        (x, y),
+        (x + tw + pad_x * 2, y + th + pad_y * 2 + baseline),
+        bg_bgr,
+        -1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        bgr_img,
+        text,
+        (x + pad_x, y + th + pad_y),
+        font,
+        scale,
+        text_bgr,
+        thickness,
+        cv2.LINE_AA,
+    )
+
+
+def generate_category_visuals(
+    pil_crop: Image.Image,
+    mask_crop: Optional[np.ndarray],
+    formatted_detections: List[Dict[str, Any]],
+    raw_detections: List[Dict[str, Any]],
+    stress_metrics: Dict[str, Any],
+    is_healthy: bool,
+    is_non_viable: bool,
+    is_dehydrated: bool,
+    max_dim: int = 640,
+    jpeg_quality: int = 78,
+) -> Dict[str, str]:
+    """
+    Generates lightweight, high-contrast, per-category annotated visual overlays (base64 JPEGs).
+    Strictly ensures BGR format before calling cv2.imencode to preserve correct color reproduction.
+    Categories produced:
+      - 'rust' (Dark Spots & Necrosis)
+      - 'microorganism' (Powdery Mildew / Surface Pathogens)
+      - 'watering' (Dehydration / Water Stress)
+      - 'healthy' (Verified Foliage)
+    """
+    orig_w, orig_h = pil_crop.size
+    rgb_arr = np.array(pil_crop.convert("RGB"))
+
+    if max(orig_h, orig_w) > max_dim:
+        sc = max_dim / float(max(orig_h, orig_w))
+        nw, nh = max(32, int(orig_w * sc)), max(32, int(orig_h * sc))
+        rgb_resized = cv2.resize(rgb_arr, (nw, nh), interpolation=cv2.INTER_AREA)
+        mask_resized = (
+            cv2.resize(mask_crop.astype(np.uint8), (nw, nh), interpolation=cv2.INTER_NEAREST).astype(bool)
+            if mask_crop is not None
+            else None
+        )
+        scale_x = nw / float(orig_w)
+        scale_y = nh / float(orig_h)
+    else:
+        nw, nh = orig_w, orig_h
+        rgb_resized = rgb_arr
+        mask_resized = mask_crop
+        scale_x = 1.0
+        scale_y = 1.0
+
+    # Explicit BGR conversion for safe OpenCV drawing and encoding
+    base_bgr = cv2.cvtColor(rgb_resized, cv2.COLOR_RGB2BGR)
+
+    plant_contours = []
+    if mask_resized is not None and np.any(mask_resized):
+        contours, _ = cv2.findContours(mask_resized.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        plant_contours = contours
+
+    category_visuals: Dict[str, str] = {}
+
+    # 1. rust (Dark Spots & Necrosis)
+    rust_boxes = [d for d in formatted_detections if d.get("class") == "dark_spots_necrosis"]
+    if rust_boxes:
+        rust_bgr = (base_bgr * 0.72).astype(np.uint8)
+        for d in rust_boxes:
+            bx1, by1, bx2, by2 = d["bbox"]
+            sx1 = max(0, int(bx1 * scale_x))
+            sy1 = max(0, int(by1 * scale_y))
+            sx2 = min(nw, int(bx2 * scale_x))
+            sy2 = min(nh, int(by2 * scale_y))
+            rust_bgr[sy1:sy2, sx1:sx2] = base_bgr[sy1:sy2, sx1:sx2]
+            cv2.rectangle(rust_bgr, (sx1, sy1), (sx2, sy2), (30, 40, 225), 2, cv2.LINE_AA)
+            conf_val = int(round(float(d.get("confidence", 0.0)) * 100.0))
+            _draw_visual_badge(rust_bgr, f"Dark Spot {conf_val}%", bg_bgr=(30, 40, 225), origin=(sx1, max(0, sy1 - 18)))
+        _draw_visual_badge(rust_bgr, f"Active Lesions ({len(rust_boxes)})", bg_bgr=(20, 25, 180), origin=(12, 12))
+    else:
+        rust_bgr = base_bgr.copy()
+        if plant_contours:
+            cv2.drawContours(rust_bgr, plant_contours, -1, (80, 190, 40), 2, cv2.LINE_AA)
+        _draw_visual_badge(rust_bgr, "Clear \u2022 0 Lesions", bg_bgr=(40, 150, 45), origin=(12, 12))
+    category_visuals["rust"] = _bgr_to_base64_jpeg(rust_bgr, quality=jpeg_quality)
+
+    # 2. microorganism (Powdery Mildew / Surface Pathogens)
+    micro_boxes = [d for d in formatted_detections if d.get("class") in ("white_powdery_residue", "yellowing_chlorosis")]
+    if micro_boxes:
+        micro_bgr = (base_bgr * 0.72).astype(np.uint8)
+        for d in micro_boxes:
+            bx1, by1, bx2, by2 = d["bbox"]
+            sx1 = max(0, int(bx1 * scale_x))
+            sy1 = max(0, int(by1 * scale_y))
+            sx2 = min(nw, int(bx2 * scale_x))
+            sy2 = min(nh, int(by2 * scale_y))
+            micro_bgr[sy1:sy2, sx1:sx2] = base_bgr[sy1:sy2, sx1:sx2]
+            cv2.rectangle(micro_bgr, (sx1, sy1), (sx2, sy2), (220, 80, 160), 2, cv2.LINE_AA)
+            c_tag = "Powdery Mildew" if d.get("class") == "white_powdery_residue" else "Chlorosis"
+            conf_val = int(round(float(d.get("confidence", 0.0)) * 100.0))
+            _draw_visual_badge(micro_bgr, f"{c_tag} {conf_val}%", bg_bgr=(180, 50, 130), origin=(sx1, max(0, sy1 - 18)))
+        _draw_visual_badge(micro_bgr, f"Surface Residue ({len(micro_boxes)})", bg_bgr=(160, 40, 110), origin=(12, 12))
+    else:
+        micro_bgr = base_bgr.copy()
+        if plant_contours:
+            cv2.drawContours(micro_bgr, plant_contours, -1, (80, 190, 40), 2, cv2.LINE_AA)
+        _draw_visual_badge(micro_bgr, "Clear \u2022 No Residue", bg_bgr=(40, 150, 45), origin=(12, 12))
+    category_visuals["microorganism"] = _bgr_to_base64_jpeg(micro_bgr, quality=jpeg_quality)
+
+    # 3. watering (Dehydration / Water Stress)
+    if is_dehydrated or is_non_viable:
+        water_bgr = base_bgr.copy()
+        hsv_w = cv2.cvtColor(rgb_resized, cv2.COLOR_RGB2HSV)
+        h_ch, s_ch, v_ch = hsv_w[:, :, 0], hsv_w[:, :, 1], hsv_w[:, :, 2]
+        is_straw = (h_ch >= 8) & (h_ch <= 32) & (s_ch >= 15) & (s_ch <= 140) & (v_ch >= 40) & (v_ch <= 235)
+        is_brown = (h_ch >= 5) & (h_ch <= 26) & (s_ch >= 25) & (v_ch <= 180)
+        stress_pix = (is_straw | is_brown)
+        if mask_resized is not None:
+            stress_pix = stress_pix & mask_resized
+
+        if np.any(stress_pix):
+            overlay = water_bgr.copy()
+            overlay[stress_pix] = (30, 130, 235)  # Amber in BGR
+            cv2.addWeighted(overlay, 0.40, water_bgr, 0.60, 0, water_bgr)
+
+        if plant_contours:
+            cv2.drawContours(water_bgr, plant_contours, -1, (30, 130, 235), 2, cv2.LINE_AA)
+
+        crispy_boxes = [d for d in formatted_detections if d.get("class") in ("crispy_brown_edges", "foliar_wilting_droop")]
+        for d in crispy_boxes:
+            bx1, by1, bx2, by2 = d["bbox"]
+            sx1 = max(0, int(bx1 * scale_x))
+            sy1 = max(0, int(by1 * scale_y))
+            sx2 = min(nw, int(bx2 * scale_x))
+            sy2 = min(nh, int(by2 * scale_y))
+            cv2.rectangle(water_bgr, (sx1, sy1), (sx2, sy2), (30, 130, 235), 2, cv2.LINE_AA)
+
+        badge_txt = "Severe Desiccation" if is_non_viable else "Dehydration Stress"
+        _draw_visual_badge(water_bgr, badge_txt, bg_bgr=(20, 110, 210), origin=(12, 12))
+    else:
+        water_bgr = base_bgr.copy()
+        if plant_contours:
+            cv2.drawContours(water_bgr, plant_contours, -1, (80, 190, 40), 2, cv2.LINE_AA)
+        _draw_visual_badge(water_bgr, "Optimal Turgor", bg_bgr=(40, 150, 45), origin=(12, 12))
+    category_visuals["watering"] = _bgr_to_base64_jpeg(water_bgr, quality=jpeg_quality)
+
+    # 4. healthy (Verified Foliage)
+    healthy_bgr = base_bgr.copy()
+    healthy_yolo = [d for d in raw_detections if d.get("class") == "healthy_leaf"]
+    if healthy_yolo:
+        for d in healthy_yolo:
+            bx1, by1, bx2, by2 = d["bbox"]
+            sx1 = max(0, int(bx1 * scale_x))
+            sy1 = max(0, int(by1 * scale_y))
+            sx2 = min(nw, int(bx2 * scale_x))
+            sy2 = min(nh, int(by2 * scale_y))
+            cv2.rectangle(healthy_bgr, (sx1, sy1), (sx2, sy2), (50, 190, 60), 2, cv2.LINE_AA)
+        _draw_visual_badge(healthy_bgr, f"Verified Foliage ({len(healthy_yolo)} zones)", bg_bgr=(35, 140, 40), origin=(12, 12))
+    else:
+        if plant_contours:
+            cv2.drawContours(healthy_bgr, plant_contours, -1, (50, 190, 60), 2, cv2.LINE_AA)
+        _draw_visual_badge(healthy_bgr, "Verified Healthy Canopy", bg_bgr=(35, 140, 40), origin=(12, 12))
+    category_visuals["healthy"] = _bgr_to_base64_jpeg(healthy_bgr, quality=jpeg_quality)
+
+    return category_visuals
 
 
 def diagnose_surface_condition(
@@ -818,7 +1242,7 @@ def diagnose_surface_condition(
         print(f"   [{i+1}] {fd['display_label']} ({fd['confidence_tier']}, conf={fd['confidence']})")
 
     # Analyze quantitative masked surface stress early (STRICTLY inside Stage 1B foliage mask)
-    stress_metrics = analyze_masked_surface_stress(pil_crop, mask_crop)
+    stress_metrics = analyze_masked_surface_stress(pil_crop, mask_crop, visual_priors=visual_priors)
     hyd = stress_metrics.get("hydration_stress", {})
     is_dehydrated = bool(
         hyd.get("is_underwatered", False)
@@ -832,15 +1256,21 @@ def diagnose_surface_condition(
     )
 
     # Protect verified healthy foliage from spurious dehydration when YOLO explicitly identifies healthy leaf tissue
+    is_colorful_foliage = bool(visual_priors.get("is_colorful_foliage", False))
     has_healthy_yolo = any(d["class"] == "healthy_leaf" and float(d.get("confidence", 0.0)) >= 0.70 for d in raw_detections)
     if has_healthy_yolo and not any(d["class"] == "crispy_brown_edges" for d in formatted_detections):
-        if (
-            not is_externally_underwatered
-            and hyd.get("crispy_brown_pct", 0.0) < 3.0
-            and hyd.get("mean_saturation_pct", 0.0) >= 38.0
-        ):
-            is_dehydrated = False
-            is_severe_dehydration = False
+        if is_colorful_foliage:
+            if not is_externally_underwatered and hyd.get("mean_saturation_pct", 0.0) >= 38.0:
+                is_dehydrated = False
+                is_severe_dehydration = False
+        else:
+            if (
+                not is_externally_underwatered
+                and hyd.get("crispy_brown_pct", 0.0) < 3.0
+                and hyd.get("mean_saturation_pct", 0.0) >= 38.0
+            ):
+                is_dehydrated = False
+                is_severe_dehydration = False
 
     # Flagship 31-Class Pathology Fallback & Co-Verification
     flagship_preds, scale_mealy_prob = predict_flagship_pathology(pil_crop)
@@ -892,6 +1322,7 @@ def diagnose_surface_condition(
         and not is_severe_dehydration
         and not has_healthy_yolo
         and (model is None)
+        and (get_symptom_weights_path() is None)
     ):
         optical_holes = detect_optical_foliar_holes(
             pil_crop=pil_crop,
@@ -960,7 +1391,23 @@ def diagnose_surface_condition(
             affected_pct = 8.5
 
     # Determine primary condition and overall health
-    is_healthy = len(formatted_detections) == 0 and not is_dehydrated
+    vitality = stress_metrics.get("vitality_metrics", {})
+    living_pigment_pct = float(vitality.get("living_pigment_pct", hyd.get("living_pigment_pct", 100.0)))
+    dead_straw_brown_pct = float(vitality.get("dead_straw_brown_pct", hyd.get("dead_straw_brown_pct", 0.0)))
+    used_fallback_roi = bool(vitality.get("used_fallback_roi", hyd.get("used_fallback_roi", False)))
+    yolo_healthy_count = sum(1 for d in raw_detections if d["class"] == "healthy_leaf" and float(d.get("confidence", 0.0)) >= 0.45)
+
+    straw_threshold = 50.0 if used_fallback_roi else 75.0
+    is_non_viable = bool(
+        (
+            living_pigment_pct < 5.0
+            and dead_straw_brown_pct >= straw_threshold
+            and yolo_healthy_count == 0
+        )
+        or is_externally_dead
+    )
+
+    is_healthy = (not is_non_viable) and (len(formatted_detections) == 0) and (not is_dehydrated)
     is_whole_leaf_necrosis = len(formatted_detections) > 0 and all(
         d["class"] in ("crispy_brown_edges", "yellowing_chlorosis")
         or (d["class"] == "dark_spots_necrosis" and (
@@ -970,7 +1417,15 @@ def diagnose_surface_condition(
         for d in formatted_detections
     )
 
-    if is_healthy:
+    if is_non_viable:
+        primary_class = "Abiotic_Non_Viable_Dead_Plant"
+        super_state = "Abiotic_Stress"
+        primary_conf = 98.0
+        is_healthy = False
+        affected_pct = 100.0
+        formatted_detections = []
+        symptom_boxes = []
+    elif is_healthy:
         primary_class = "Healthy_Foliage"
         primary_conf = 95.0
         super_state = "Healthy"
@@ -980,10 +1435,18 @@ def diagnose_surface_condition(
         or is_severe_dehydration
         or is_whole_leaf_necrosis
     ):
-        primary_class = "Abiotic_Dehydration_Underwatering"
-        super_state = "Abiotic_Stress"
-        primary_conf = 88.0 if hyd.get("severe_underwatering", False) else 78.0
-        formatted_detections = [d for d in formatted_detections if d["class"] in ("crispy_brown_edges", "yellowing_chlorosis")]
+        if is_colorful_foliage and not (hyd.get("contour_tortuosity", 0.0) >= 4.5 and hyd.get("mean_saturation_pct", 0.0) < 35.0):
+            # Colorful foliage (e.g. red Aglaonema): Richly saturated foliage without severe curling is healthy
+            primary_class = "Healthy_Foliage"
+            primary_conf = 95.0
+            super_state = "Healthy"
+            is_healthy = True
+            is_dehydrated = False
+        else:
+            primary_class = "Abiotic_Dehydration_Underwatering"
+            super_state = "Abiotic_Stress"
+            primary_conf = 88.0 if hyd.get("severe_underwatering", False) else 78.0
+            formatted_detections = [d for d in formatted_detections if d["class"] in ("crispy_brown_edges", "yellowing_chlorosis")]
     else:
         # Sort by severity/confidence
         top_det = max(formatted_detections, key=lambda x: x["confidence"])
@@ -1029,37 +1492,74 @@ def diagnose_surface_condition(
         draw.rectangle([x1, max(0, y1 - 20), x1 + len(lbl) * 8, y1], fill=col)
         draw.text((x1 + 4, max(0, y1 - 18)), lbl, fill=(255, 255, 255))
 
+    # Build dynamic evidence-based commentary and category visuals
+    w_px, h_px = pil_crop.size
+    dynamic_summary, category_comments = build_dynamic_diagnostic_commentary(
+        species_name=species_name,
+        primary_class=primary_class,
+        is_healthy=is_healthy,
+        is_non_viable=is_non_viable,
+        is_dehydrated=is_dehydrated,
+        affected_pct=affected_pct,
+        formatted_detections=formatted_detections,
+        raw_detections=raw_detections,
+        stress_metrics=stress_metrics,
+        visual_priors=visual_priors,
+        img_w=w_px,
+        img_h=h_px,
+    )
+
+    category_visuals = generate_category_visuals(
+        pil_crop=pil_crop,
+        mask_crop=mask_crop,
+        formatted_detections=formatted_detections,
+        raw_detections=raw_detections,
+        stress_metrics=stress_metrics,
+        is_healthy=is_healthy,
+        is_non_viable=is_non_viable,
+        is_dehydrated=is_dehydrated,
+    )
+
     is_pure_dehydration = (primary_class == "Abiotic_Dehydration_Underwatering")
+    is_non_viable_case = (primary_class == "Abiotic_Non_Viable_Dead_Plant")
 
     return {
         "primary_class": primary_class,
         "super_state": super_state,
         "confidence": primary_conf,
         "is_healthy": is_healthy,
+        "is_non_viable": is_non_viable,
         "affected_area_percent": affected_pct,
         "detections": formatted_detections,
         "weights_configured": (model is not None),
+        "dynamic_summary": dynamic_summary,
+        "category_comments": category_comments,
+        "category_visuals": category_visuals,
         "lesion_info": {
-            "has_spots": (not is_pure_dehydration) and (len(formatted_detections) > 0),
-            "spots_count": 0 if is_pure_dehydration else len(formatted_detections),
+            "has_spots": (not is_pure_dehydration) and (not is_non_viable_case) and (len(formatted_detections) > 0),
+            "spots_count": 0 if (is_pure_dehydration or is_non_viable_case) else len(formatted_detections),
             "infected_area_pct": 0.0 if is_pure_dehydration else affected_pct,
             "annotated_img": annotated,
-            "boxes": [] if is_pure_dehydration else [d["bbox"] for d in formatted_detections],
+            "boxes": [] if (is_pure_dehydration or is_non_viable_case) else [d["bbox"] for d in formatted_detections],
         },
         "surface_stress": stress_metrics,
         "predictions": [
-            {"rank": 1, "class_name": primary_class, "condition_name": "Dehydration / Water Stress", "confidence": primary_conf}
-        ] if is_pure_dehydration else (
+            {"rank": 1, "class_name": "Abiotic_Non_Viable_Dead_Plant", "condition_name": "Severe Desiccation / Likely Non-Viable (Dead Plant)", "confidence": 98.0}
+        ] if is_non_viable_case else (
             [
-                {
-                    "rank": idx + 1,
-                    "class_name": det["class"],
-                    "condition_name": det["display_label"],
-                    "confidence": round(det["confidence"] * 100.0, 1),
-                }
-                for idx, det in enumerate(formatted_detections)
-            ] if formatted_detections else [
-                {"rank": 1, "class_name": "Healthy_Foliage", "condition_name": "Healthy Foliage", "confidence": 95.0}
-            ]
+                {"rank": 1, "class_name": primary_class, "condition_name": "Dehydration / Water Stress", "confidence": primary_conf}
+            ] if is_pure_dehydration else (
+                [
+                    {
+                        "rank": idx + 1,
+                        "class_name": det["class"],
+                        "condition_name": det["display_label"],
+                        "confidence": round(det["confidence"] * 100.0, 1),
+                    }
+                    for idx, det in enumerate(formatted_detections)
+                ] if formatted_detections else [
+                    {"rank": 1, "class_name": "Healthy_Foliage", "condition_name": "Healthy Foliage", "confidence": 95.0}
+                ]
+            )
         ),
     }

@@ -189,6 +189,34 @@ def wait_for_port(port: int, name: str, timeout: int = 40) -> bool:
             time.sleep(0.8)
     return False
 
+def free_ports_if_bound(ports: list[int]):
+    """Detects and frees any stale or orphaned processes occupying target ports on Windows."""
+    if sys.platform != "win32":
+        return
+    for port in ports:
+        try:
+            res = subprocess.run(
+                ["netstat", "-ano", "-p", "tcp"],
+                capture_output=True,
+                text=True,
+                check=False
+            )
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[3].upper() == "LISTENING":
+                    if parts[1].endswith(f":{port}"):
+                        pid = parts[4]
+                        try:
+                            pid_int = int(pid)
+                            if pid_int != os.getpid() and pid_int > 4:
+                                print(f"[*] Port {port} is occupied by stale process (PID {pid}). Freeing port...")
+                                subprocess.run(["taskkill", "/F", "/T", "/PID", pid], capture_output=True, check=False)
+                                time.sleep(0.5)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
 def main():
     parser = argparse.ArgumentParser(description="FYP CoreTech One-Click Multi-Service Launcher")
     parser.add_argument("--mode", choices=["flagship", "baseline"], default="flagship",
@@ -217,6 +245,11 @@ def main():
 
     print(f"[*] Mode: {args.mode.upper()}")
     print(f"[*] Local Network IP: {local_ip}")
+
+    # Ensure target ports 8000 & 8001 are free before binding
+    print("[*] Checking ports 8000 & 8001 for stale background processes...")
+    free_ports_if_bound([8000, 8001])
+
     print(f"[*] Starting Service 1: {id_title} on Port 8000...")
     p1 = subprocess.Popen([python_exe, str(id_script)], cwd=str(id_script.parent))
 
@@ -228,7 +261,7 @@ def main():
     discovery_stop_event = None
 
     # Graceful shutdown handler
-    def cleanup(signum=None, frame=None):
+    def cleanup(signum=None, frame=None, exit_code=0):
         print("\n\n[*] Shutting down all services cleanly...")
         if discovery_stop_event is not None:
             discovery_stop_event.set()
@@ -243,7 +276,7 @@ def main():
                     except Exception:
                         pass
         print("[✓] All services stopped. Goodbye!")
-        sys.exit(0)
+        sys.exit(exit_code)
 
     signal.signal(signal.SIGINT, cleanup)
     signal.signal(signal.SIGTERM, cleanup)
@@ -278,6 +311,17 @@ def main():
                 if time.time() - start_t > 35:
                     print("[!] Timeout waiting for Cloudflare Tunnel URL.")
                     break
+
+            # Drain tunnel output in background thread to prevent stdout pipe deadlock
+            def _drain_tunnel(proc):
+                try:
+                    for _ in iter(proc.stdout.readline, ""):
+                        pass
+                except Exception:
+                    pass
+
+            t_drain = threading.Thread(target=_drain_tunnel, args=(p_tunnel,), daemon=True)
+            t_drain.start()
 
     # Write active URLs to target files for local access and tools
     target_files = [
@@ -332,14 +376,15 @@ def main():
             time.sleep(1)
             if p1.poll() is not None:
                 print(f"[!] Service 1 (Port 8000) exited unexpectedly with code {p1.returncode}")
-                cleanup()
+                cleanup(exit_code=1)
             if p2.poll() is not None:
                 print(f"[!] Service 2 (Port 8001) exited unexpectedly with code {p2.returncode}")
-                cleanup()
+                cleanup(exit_code=1)
             if p_tunnel is not None and p_tunnel.poll() is not None:
                 print(f"[!] Cloudflare tunnel closed unexpectedly with code {p_tunnel.returncode}")
+                cleanup(exit_code=1)
     except KeyboardInterrupt:
-        cleanup()
+        cleanup(exit_code=0)
 
 if __name__ == "__main__":
     main()

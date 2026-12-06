@@ -12,10 +12,18 @@ import numpy as np
 from PIL import Image
 import cv2
 
-def analyze_abiotic_stress(pil_img: Image.Image, spots_count: int = 0) -> dict:
+from typing import Optional, Dict, Any
+
+def analyze_abiotic_stress(
+    pil_img: Image.Image,
+    spots_count: int = 0,
+    visual_priors: Optional[Dict[str, Any]] = None,
+) -> dict:
     """
     Performs algorithmic colorimetric and morphological analysis on plant foliage.
     """
+    visual_priors = visual_priors or {}
+    is_colorful_foliage = bool(visual_priors.get("is_colorful_foliage", False))
     # Convert PIL Image to BGR (OpenCV format)
     rgb = np.array(pil_img.convert("RGB"))
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -71,11 +79,12 @@ def analyze_abiotic_stress(pil_img: Image.Image, spots_count: int = 0) -> dict:
     chlorosis_pct = round((yellow_pixel_count / leaf_pixel_count) * 100, 1)
 
     # Anthocyanin / Natural Red Pigment Check (e.g. Red Aglaonema / Chinese Evergreen, Caladium, Coleus)
-    # Living red/pink variegation has strong magenta/red component (LAB a* >= 133)
+    # Living red/pink variegation has strong magenta/red component (LAB a* >= 135, R > G + 35, Hue in red 0-6 or 160-180)
     anthocyanin_mask_full = (
-        ((hsv[:, :, 0] <= 24) | (hsv[:, :, 0] >= 162)) &
-        (hsv[:, :, 1] >= 50) &
-        (lab[:, :, 1] >= 133) &
+        ((hsv[:, :, 0] <= 6) | (hsv[:, :, 0] >= 160)) &
+        (hsv[:, :, 1] >= 60) &
+        (lab[:, :, 1] >= 135) &
+        (rgb[:, :, 0].astype(int) > rgb[:, :, 1].astype(int) + 35) &
         leaf_mask
     )
     anthocyanin_pct = round((np.count_nonzero(anthocyanin_mask_full) / leaf_pixel_count) * 100, 1)
@@ -88,6 +97,11 @@ def analyze_abiotic_stress(pil_img: Image.Image, spots_count: int = 0) -> dict:
         (lab[:, :, 1] < 133) &  # Exclude living red/pink anthocyanin pigments!
         leaf_mask
     )
+    if is_colorful_foliage or anthocyanin_pct >= 15.0:
+        # Exclude high-saturation red/pink/magenta pixels (S >= 90 in OpenCV 0-255 scale)
+        # so vibrant crimson foliage is never counted as crispy brown edges
+        brown_mask_full = brown_mask_full & (hsv[:, :, 1] < 90)
+
     brown_pixel_count = np.count_nonzero(brown_mask_full)
     crispness_pct = round((brown_pixel_count / leaf_pixel_count) * 100, 1)
 
@@ -128,17 +142,12 @@ def analyze_abiotic_stress(pil_img: Image.Image, spots_count: int = 0) -> dict:
     status_summary = ""
 
     # Check Underwatering (Drought Stress)
-    if anthocyanin_pct >= 3.0:
-        # For naturally red/pink variegated foliage (Aglaonema, Caladium, Coleus):
-        # Require genuine high surface wrinkling and dull necrosis for underwatering
-        is_underwatered = bool(
-            (crispness_pct >= 5.0 and wrinkle_index >= 22.0) or
-            (wrinkle_index >= 30.0 and mean_sat < 36.0)
-        )
-        severe_underwatering = bool(
-            (wrinkle_index >= 32.0 and crispness_pct >= 6.0) or
-            (wrinkle_index >= 38.0)
-        )
+    if is_colorful_foliage or anthocyanin_pct >= 15.0:
+        # For naturally red/pink/colorful foliage (Aglaonema, Caladium, Coleus):
+        # Require BOTH severe curling (tortuosity >= 4.5) AND low saturation (mean_sat < 35%)
+        # before triggering Grade 2 Dehydration on colorful foliage.
+        is_underwatered = bool(tortuosity >= 4.5 and mean_sat < 35.0)
+        severe_underwatering = bool(tortuosity >= 5.5 and mean_sat < 30.0)
     else:
         is_underwatered = bool(
             crispness_pct >= 9.0 or
@@ -213,7 +222,7 @@ def analyze_abiotic_stress(pil_img: Image.Image, spots_count: int = 0) -> dict:
             "Do NOT prune mildly scorched leaves that still retain healthy green photosynthetic tissue.",
             "Ensure consistent root hydration to help foliage withstand ambient heat."
         ]
-    elif mean_sat < 32.0 and vigor_pct < 60.0:
+    elif mean_sat < 32.0 and vigor_pct < 60.0 and not (is_colorful_foliage or anthocyanin_pct >= 15.0):
         water_status = "Mild Dehydration / Desaturation"
         water_severity = "Low"
         status_summary = "Foliage shows slight desaturation and reduced chlorophyll glossiness, consistent with early moisture depletion."
@@ -223,7 +232,10 @@ def analyze_abiotic_stress(pil_img: Image.Image, spots_count: int = 0) -> dict:
     else:
         water_status = "Optimal Foliar Turgor & Hydration"
         water_severity = "Normal"
-        status_summary = f"Healthy foliar turgor with {vigor_pct}% green chlorophyll index and normal leaf hydration."
+        if is_colorful_foliage or anthocyanin_pct >= 15.0:
+            status_summary = f"Healthy colorful foliar turgor with rich pigment saturation ({mean_sat:.1f}%) and optimal hydration."
+        else:
+            status_summary = f"Healthy foliar turgor with {vigor_pct}% green chlorophyll index and normal leaf hydration."
         remedial_advice = [
             "Maintain current watering schedule.",
             "Always feel soil dryness before watering."

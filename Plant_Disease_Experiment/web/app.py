@@ -631,6 +631,19 @@ def build_multi_category_diagnosis(data: dict) -> dict:
             ],
             "badges": ["Optimal Turgor", "Hydration Equilibrium"]
         }
+
+    category_comments = data.get("category_comments", {})
+    category_visuals = data.get("category_visuals", {})
+    for cat_id, item in [
+        ("microorganism", micro_item),
+        ("pest_insect", pest_item),
+        ("rust", rust_item),
+        ("watering", water_item),
+    ]:
+        if cat_id in category_comments and category_comments[cat_id]:
+            item["summary"] = category_comments[cat_id]
+        if cat_id in category_visuals and category_visuals[cat_id]:
+            item["visual_base64"] = category_visuals[cat_id]
         
     return {
         "microorganism": micro_item,
@@ -644,6 +657,7 @@ def build_foliar_hole_analysis(data: dict) -> dict:
     spec_name = str(species.get("name", "")).lower()
     diag = data.get("diagnosis", {})
     cond_name = str(diag.get("condition_name", "")).lower()
+    class_id = str(diag.get("class_id", ""))
     is_healthy = bool(diag.get("is_healthy", False))
     spots = data.get("spots", {})
     abiotic = data.get("abiotic", {})
@@ -680,7 +694,7 @@ def build_foliar_hole_analysis(data: dict) -> dict:
     surface_stress = data.get("surface_stress", {})
     ver_meta = data.get("verification_meta", {})
     detections = data.get("detections", [])
-    has_bite_detection = any("hole" in str(d.get("class", "")).lower() or "chew" in str(d.get("class", "")).lower() or "bite" in str(d.get("display_label", "")).lower() for d in detections)
+    has_bite_detection = any("chewed_holes_stippling" in str(d.get("class", "")) for d in detections)
     has_optical_holes = bool(
         foliar_damage.get("has_bug_bite_holes", False)
         or surface_stress.get("has_optical_bite_holes", False)
@@ -688,10 +702,15 @@ def build_foliar_hole_analysis(data: dict) -> dict:
         or has_bite_detection
     )
 
-    is_pest_chew = any(k in cond_name for k in ["chew", "bite", "caterpillar", "beetle", "grasshopper", "slug", "snail", "leaf-cutter"]) or \
-                   any(k in alert_str for k in ["chew", "bite"]) or \
-                   bool(abiotic.get("is_pest", False)) or \
-                   has_optical_holes
+    if is_healthy or cond_name in ("healthy foliage", "healthy plant", "no plant detected") or class_id in ("Healthy_Foliage", "Abiotic_Non_Viable_Dead_Plant", "Abiotic_Terminal_Dead_Plant") or "non-viable" in cond_name or "dead plant" in cond_name or data.get("is_non_viable", False):
+        is_pest_chew = False
+    else:
+        is_pest_chew = (
+            class_id in ("Chewing_Pests_Bug_Bites_Holes", "Rust_Fungi_With_Bug_Bites")
+            or any(k in cond_name for k in ["chew", "bite", "caterpillar", "beetle", "grasshopper", "slug", "snail", "leaf-cutter"])
+            or bool(abiotic.get("is_pest", False))
+            or (has_optical_holes and not is_healthy)
+        )
     if is_pest_chew:
         cnt = foliar_damage.get("bite_holes_count") or surface_stress.get("bite_holes_count") or 3
         count_str = f"{cnt} irregular chew perforation{'s' if cnt != 1 else ''}"
@@ -1056,6 +1075,8 @@ async def api_predict(
             effective_key = gemini_api_key if isinstance(gemini_api_key, str) and gemini_api_key.strip() else get_gemini_api_key()
             effective_sms = soil_moisture_status if isinstance(soil_moisture_status, str) else None
             v2_res = run_v2_diagnosis(pil_img, secondary_img=macro_pil, gemini_api_key=effective_key, soil_moisture_status=effective_sms)
+            v2_res["image_width"] = pil_img.width
+            v2_res["image_height"] = pil_img.height
 
             if not v2_res.get("is_plant", True) or v2_res.get("status") == "no_plant" or v2_res.get("species", {}).get("name") == "No Plant Detected":
                 prep_b64 = v2_res.get("preprocessed_image_base64")
@@ -1170,7 +1191,8 @@ async def api_predict(
                 or ver_meta.get("has_bug_bites_holes", False)
                 or ver_meta.get("verified_pest_class") is not None
             )
-            is_dead_cond = bool((class_id == "Abiotic_Terminal_Dead_Plant" or stress.get("is_dead", False) or ver_meta.get("is_dead_beyond_saving", False)) and not is_pest_cond)
+            is_non_viable_cond = bool(class_id == "Abiotic_Non_Viable_Dead_Plant" or v2_res.get("is_non_viable", False) or stress.get("is_non_viable", False))
+            is_dead_cond = bool((is_non_viable_cond or class_id == "Abiotic_Terminal_Dead_Plant" or stress.get("is_dead", False) or ver_meta.get("is_dead_beyond_saving", False)) and not is_pest_cond)
             is_desiccated_cond = bool((class_id == "Abiotic_Severe_Desiccation_Dried_Plant" or stress.get("is_dried", False) or ver_meta.get("is_dried", False) or is_dead_cond) and not is_pest_cond)
             is_underwatered_cond = bool((class_id == "Abiotic_Dehydration_Underwatering" or ver_meta.get("is_underwatered", False)) and not is_pest_cond and not is_desiccated_cond and not is_dead_cond)
 
@@ -1183,11 +1205,18 @@ async def api_predict(
                 pdi_label = f"Grade {pdi_grade}: Active Biotic Infestation ({class_id})"
                 pdi_color = "#dc2626"
                 pdi_action = "Isolate specimen immediately to halt pest spread. Dab with 70% alcohol and spray insecticidal soap / neem oil."
+            elif is_non_viable_cond:
+                pdi_grade = 4
+                pdi_label = "Grade 4: Severe Desiccation / Likely Non-Viable"
+                pdi_color = "#450a0a"
+                pdi_action = "Gently scratch the base of the stem or crown with a fingernail. If there is no green or moist tissue underneath, the plant is no longer viable and cannot be revived."
+                v2_res["needs_user_soil_check"] = False
             elif is_dead_cond:
                 pdi_grade = 4
                 pdi_label = "Grade 4: Total Cellular Death / Terminal (Non-Viable)"
                 pdi_color = "#450a0a"
                 pdi_action = "Irreversible tissue mortality. Perform stem snap test; safely prune or discard non-viable plant matter."
+                v2_res["needs_user_soil_check"] = False
             elif is_desiccated_cond:
                 pdi_grade = 3
                 pdi_label = "Grade 3: Severe Foliar Desiccation & Dehydration"
@@ -1243,7 +1272,8 @@ async def api_predict(
 
             # Abiotic stress analysis (compatible with both Web UI & Flutter App)
             spots_count = int(spots_info.get("spots_count", 0))
-            abiotic_analysis = analyze_abiotic_stress(pil_img, spots_count=spots_count if has_spots else 0)
+            vp = v2_res.get("species", {}).get("visual_priors") or v2_res.get("visual_priors", {})
+            abiotic_analysis = analyze_abiotic_stress(pil_img, spots_count=spots_count if has_spots else 0, visual_priors=vp)
 
             hyd = stress.get("hydration_stress", {}) if isinstance(stress, dict) else {}
             is_underwatered = (hyd.get("is_underwatered", False) and not is_healthy) or (v2_res.get("diagnosis", {}).get("class_id") == "Abiotic_Dehydration_Underwatering")
@@ -1252,7 +1282,19 @@ async def api_predict(
             level = "Low"
             stype = "Normal"
             rec = "Optimal hydration levels detected on foliage."
-            if hyd.get("severe_underwatering", False) or is_underwatered or is_underwatered_cond:
+            if is_non_viable_cond:
+                level = "Terminal"
+                stype = "Severe Desiccation / Likely Non-Viable (Dead Plant)"
+                rec = "Gently scratch the base of the stem or crown with a fingernail. If there is no green or moist tissue underneath, the plant is no longer viable and cannot be revived."
+            elif is_dead_cond:
+                level = "Terminal"
+                stype = "Total Cellular Death / Dead Specimen"
+                rec = "Specimen is non-viable and beyond saving. Conduct stem snap test, prune non-viable tissue, or discard dead plant matter and sanitize container."
+            elif is_pest_cond:
+                level = "Critical"
+                stype = f"Biotic Pest Infestation ({class_id})"
+                rec = f"Active pest infestation detected ({class_id}). Quarantine plant and treat immediately with targeted insecticidal soap, neem oil, or alcohol swabs."
+            elif hyd.get("severe_underwatering", False) or is_underwatered or is_underwatered_cond:
                 level = "High" if hyd.get("severe_underwatering", False) else "Moderate"
                 if effective_sms == "dry":
                     stype = "Underwatering Dehydration (Needs Water)"
@@ -1271,14 +1313,6 @@ async def api_predict(
                 level = "Moderate"
                 stype = "Solar Scorch / Sunburn"
                 rec = "Move plant back from harsh direct midday sunlight into bright indirect/filtered light."
-            elif is_pest_cond:
-                level = "Critical"
-                stype = f"Biotic Pest Infestation ({class_id})"
-                rec = f"Active pest infestation detected ({class_id}). Quarantine plant and treat immediately with targeted insecticidal soap, neem oil, or alcohol swabs."
-            elif is_dead_cond:
-                level = "Terminal"
-                stype = "Total Cellular Death / Dead Specimen"
-                rec = "Specimen is non-viable and beyond saving. Conduct stem snap test, prune non-viable tissue, or discard dead plant matter and sanitize container."
             elif is_desiccated_cond:
                 level = "Critical"
                 stype = "Severe Desiccation / Dried Foliage"
@@ -1291,15 +1325,25 @@ async def api_predict(
                 "stress_type": stype,
                 "recommendation": rec,
                 "is_pest": is_pest_cond,
-                "is_underwatered": is_underwatered or is_underwatered_cond,
-                "is_overwatered": is_overwatered,
-                "is_sunburned": is_sunburned,
-                "is_dried": is_desiccated_cond,
-                "is_dead": is_dead_cond,
-                "desiccation_grade": stress.get("desiccation_grade", "Non-Viable / Dead") if is_dead_cond else (stress.get("desiccation_grade", "Severe Desiccation") if is_desiccated_cond else ("Needs Water" if (is_underwatered or is_underwatered_cond) else "Normal")),
+                "is_underwatered": (is_underwatered or is_underwatered_cond) and not is_non_viable_cond,
+                "is_overwatered": is_overwatered and not is_non_viable_cond,
+                "is_sunburned": is_sunburned and not is_non_viable_cond,
+                "is_dried": is_desiccated_cond or is_non_viable_cond,
+                "is_dead": is_dead_cond or is_non_viable_cond,
+                "desiccation_grade": "Non-Viable / Dead" if is_non_viable_cond else (stress.get("desiccation_grade", "Non-Viable / Dead") if is_dead_cond else (stress.get("desiccation_grade", "Severe Desiccation") if is_desiccated_cond else ("Needs Water" if (is_underwatered or is_underwatered_cond) else "Normal"))),
             })
 
-            if is_pest_cond:
+            if is_non_viable_cond:
+                abiotic_analysis["water_status"] = "Desiccated / Non-Viable"
+                abiotic_analysis["water_severity"] = "Critical"
+                abiotic_analysis["aging_status"] = "Total Desiccation (Non-Viable)"
+                abiotic_analysis["status_summary"] = "Specimen foliage exhibits total cellular collapse and severe straw-brown desiccation with near-zero living pigment."
+                abiotic_analysis["abiotic_actions"] = [
+                    "Gently scratch the base of the stem or crown with a fingernail. If there is no green or moist tissue underneath, the plant is no longer viable and cannot be revived.",
+                    "Inspect roots for dry, hollow, or brittle condition; if no firm white roots remain, safely discard plant matter.",
+                    "Do NOT add water or fertilizer to a non-viable specimen."
+                ]
+            elif is_pest_cond:
                 abiotic_analysis["water_status"] = "Normal (Pest Attack Dominates)"
                 abiotic_analysis["water_severity"] = "None"
                 abiotic_analysis["aging_status"] = "Pest Feeding Damage"
@@ -1420,6 +1464,9 @@ async def api_predict(
             v2_res.setdefault("affected_area_percent", 0.0)
             v2_res.setdefault("needs_user_soil_check", False)
             v2_res.setdefault("detections", [])
+            v2_res.setdefault("dynamic_summary", "")
+            v2_res.setdefault("category_comments", {})
+            v2_res.setdefault("category_visuals", {})
             if "species" in v2_res and "visual_priors" not in v2_res["species"]:
                 v2_res["species"]["visual_priors"] = {
                     "is_variegated": False,

@@ -9,11 +9,13 @@ Implements Stages 0 -> 1A -> 1B -> 2 -> 3 -> 4 with graceful user recommendation
   - Stage 4: Actionable Recommendations & Backward-Compatible Flutter Payload
 """
 import io
+import re
 import sys
 import time
 import base64
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -360,7 +362,109 @@ SURFACE_CARE_MAP = {
             "Check neighboring plants: If plant death occurred suddenly, inspect surrounding plants for hidden root rot, soil pests, or systemic pathogen spread.",
         ],
     },
+    "Abiotic_Non_Viable_Dead_Plant": {
+        "condition_name": "Severe Desiccation / Likely Non-Viable (Dead Plant)",
+        "category": "Non-Viable / Severe Desiccation",
+        "severity": "Terminal (Non-Viable)",
+        "summary": "Specimen foliage exhibits extreme cellular collapse and straw-brown desiccation with near-zero living pigment. Vascular tissue appears non-viable.",
+        "immediate_actions": [
+            "Gently scratch the base of the stem or crown with a fingernail. If there is no green or moist tissue underneath, the plant is no longer viable and cannot be revived.",
+            "Inspect main root-ball: If roots are completely dry, brittle, or hollow papery husks without firm white/cream cores, recovery is impossible.",
+            "Safely discard dead plant matter and sanitize container thoroughly before replanting.",
+        ],
+    },
 }
+
+
+BOTANICAL_POTTED_KEYWORDS = (
+    "flowerpot", "pot", "planter", "soil", "potting", "twig", "straw",
+    "hay", "dried", "leaf", "plant", "houseplant", "flora", "grass",
+    "root", "stem", "branch", "herb"
+)
+
+
+def check_botanical_potted_context(ver_msg: Any, ver_meta: Optional[Dict[str, Any]]) -> bool:
+    if ver_meta is None:
+        ver_meta = {}
+
+    plant_prob = float(ver_meta.get("plant_prob", 0.0) or 0.0)
+    botanical_score = float(ver_meta.get("botanical_score", 0.0) or 0.0)
+    if plant_prob >= 0.15 or botanical_score >= 15.0:
+        return True
+
+    tokens = []
+    for key in ("raw_labels", "top_categories", "detected_mode", "top_detected_object", "reason", "subject"):
+        val = ver_meta.get(key)
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                tokens.append(str(item))
+        elif val:
+            tokens.append(str(val))
+
+    clean_msg = re.sub(r'\b(non-plant|non plant|no plant)\b', '', str(ver_msg or ''), flags=re.IGNORECASE)
+    tokens.append(clean_msg)
+
+    text_to_search = " ".join(tokens).lower()
+    words = set(re.findall(r'[a-z]+', text_to_search))
+
+    for w in words:
+        if w in BOTANICAL_POTTED_KEYWORDS:
+            return True
+        if w.rstrip('s') in BOTANICAL_POTTED_KEYWORDS:
+            return True
+        if w in ("leaves", "floral", "planters", "flowerpots", "houseplants"):
+            return True
+        for kw in BOTANICAL_POTTED_KEYWORDS:
+            if len(kw) >= 4 and kw in w:
+                return True
+
+    return False
+
+
+def evaluate_potted_husk_desiccation_roi(pil_img: Image.Image) -> Tuple[bool, float, float]:
+    """
+    Evaluates the central 60% ROI of an image to detect severe foliar desiccation / dead straw husk:
+    - living_pigment_pct < 5.0%
+    - dead_straw_brown_pct >= 50.0%
+    Uses the exact same HSV and CIELAB color spaces as surface_pathology.py.
+    """
+    w, h = pil_img.size
+    x1 = int(0.20 * w)
+    x2 = int(0.80 * w)
+    y1 = int(0.20 * h)
+    y2 = int(0.80 * h)
+    if x2 <= x1 or y2 <= y1:
+        return False, 0.0, 0.0
+
+    np_img = np.array(pil_img.convert("RGB"))
+    roi = np_img[y1:y2, x1:x2]
+    if roi.size == 0:
+        return False, 0.0, 0.0
+
+    lab = cv2.cvtColor(roi, cv2.COLOR_RGB2LAB)
+    hsv = cv2.cvtColor(roi, cv2.COLOR_RGB2HSV)
+
+    a_ch = lab[:, :, 1]
+    h_ch = hsv[:, :, 0]
+    s_ch = hsv[:, :, 1]
+    v_ch = hsv[:, :, 2]
+
+    total_pixels = roi.shape[0] * roi.shape[1]
+    if total_pixels == 0:
+        return False, 0.0, 0.0
+
+    # 1. Living Pigment Check (Green Chlorophyll OR High-Saturation Colorful Foliage)
+    is_green_chlorophyll = (((h_ch >= 22) & (h_ch <= 95) & (s_ch >= 25) & (v_ch >= 25)) | (a_ch < 123))
+    is_colorful_pigment = (((h_ch <= 6) | (h_ch >= 150)) & (s_ch >= 90) & (v_ch >= 35) & (a_ch >= 132))
+    is_living_pigment = is_green_chlorophyll | is_colorful_pigment
+    living_pigment_pct = round(float(np.mean(is_living_pigment) * 100.0), 1)
+
+    # 2. Straw / Brown Desiccation Dominance (H: 8-32, S: 15-140, V: 40-235 in OpenCV HSV)
+    is_dead_straw_brown = (h_ch >= 8) & (h_ch <= 32) & (s_ch >= 15) & (s_ch <= 140) & (v_ch >= 40) & (v_ch <= 235)
+    dead_straw_brown_pct = round(float(np.mean(is_dead_straw_brown) * 100.0), 1)
+
+    is_desiccated = bool(living_pigment_pct < 5.0 and dead_straw_brown_pct >= 50.0)
+    return is_desiccated, living_pigment_pct, dead_straw_brown_pct
 
 
 def run_v2_diagnosis(
@@ -416,6 +520,9 @@ def run_v2_diagnosis(
             "status_message": q_info["reason"],
             "recommendations": q_info["recommendations"],
             "quality_metrics": q_info,
+            "dynamic_summary": "",
+            "category_comments": {},
+            "category_visuals": {},
             "diagnosis": {"condition_name": "Retake Photo Recommended", "category": "Image Quality Issue", "is_healthy": True, "confidence": 0.0, "severity": "None"},
             "spots": {"has_spots": False, "spots_count": 0, "infected_area_pct": 0.0, "status_message": q_info["reason"], "annotated_image_base64": prep_b64},
             "care_guide": {"summary": q_info["reason"], "immediate_actions": q_info["recommendations"], "treatment": {"organic": [], "chemical": []}, "prevention": [], "symptoms": [], "causes": []},
@@ -428,6 +535,15 @@ def run_v2_diagnosis(
 
     # 2. Stage 1A: Multi-Tier Botanical Verification Gate (Online + Robust Local Semantic Verifier)
     is_plant, ver_msg, ver_meta = verify_plant_online(pil_img, explicit_api_key=gemini_api_key)
+    is_desiccated_bypass = False
+    if not is_plant:
+        cond_a = check_botanical_potted_context(ver_msg, ver_meta)
+        cond_b, roi_living, roi_straw = evaluate_potted_husk_desiccation_roi(pil_img)
+        if cond_a and cond_b:
+            print(f"[Stage 1A Bypass] Dead potted husk detected (living={roi_living}%, straw={roi_straw}%). Bypassing Stage 1A non-plant rejection.")
+            is_plant = True
+            is_desiccated_bypass = True
+
     if not is_plant:
         recs = [
             "Point your camera directly at a living plant, leaf cluster, cactus, or flower.",
@@ -462,6 +578,9 @@ def run_v2_diagnosis(
             "status_message": ver_msg,
             "recommendations": recs,
             "verification_meta": ver_meta,
+            "dynamic_summary": "",
+            "category_comments": {},
+            "category_visuals": {},
             "diagnosis": {"condition_name": "No Plant Detected", "category": "Non-Plant Subject", "is_healthy": True, "confidence": 0.0, "severity": "None"},
             "spots": {"has_spots": False, "spots_count": 0, "infected_area_pct": 0.0, "status_message": ver_msg, "annotated_image_base64": prep_b64},
             "care_guide": {
@@ -488,11 +607,11 @@ def run_v2_diagnosis(
     is_infestation = bool(ver_meta.get("is_infestation", False) or verified_pest is not None)
     is_verified_disease = bool(ver_meta.get("is_verified_disease", False) or verified_pathology is not None)
     is_underwatered_specimen = bool(ver_meta.get("is_underwatered", False))
-    is_dried_specimen = bool(ver_meta.get("is_dried", False)) and not is_infestation and not is_verified_disease
-    is_dead_specimen = bool(ver_meta.get("is_dead_beyond_saving", False)) and not is_infestation and not is_verified_disease
+    is_dried_specimen = (bool(ver_meta.get("is_dried", False)) or is_desiccated_bypass) and not is_infestation and not is_verified_disease
+    is_dead_specimen = (bool(ver_meta.get("is_dead_beyond_saving", False)) or is_desiccated_bypass) and not is_infestation and not is_verified_disease
 
     if not iso["detected"] or iso["dominant_coverage_pct"] < QUALITY_THRESHOLDS["min_plant_coverage_pct"]:
-        if is_plant or is_dried_specimen or is_dead_specimen or is_infestation or is_underwatered_specimen or is_verified_disease:
+        if is_plant or is_dried_specimen or is_dead_specimen or is_infestation or is_underwatered_specimen or is_verified_disease or is_desiccated_bypass:
             # Fall back to using the full photo for dried, dead, infested, or irregular botanical subjects
             iso["crop_img"] = pil_img
             iso["masked_crop_img"] = pil_img
@@ -520,6 +639,9 @@ def run_v2_diagnosis(
                 "status_message": msg,
                 "recommendations": recs,
                 "isolation_meta": {"instances_count": iso["instances_count"], "dominant_coverage_pct": cov},
+                "dynamic_summary": "",
+                "category_comments": {},
+                "category_visuals": {},
                 "species": {"name": "Move Closer to Plant", "confidence": 0.0, "detected_mode": "Stage 1B Coverage Gate", "top_candidates": []},
                 "diagnosis": {"condition_name": "Subject Too Far", "category": "Framing Issue", "is_healthy": True, "confidence": 0.0, "severity": "None"},
                 "spots": {"has_spots": False, "spots_count": 0, "infected_area_pct": 0.0, "status_message": msg, "annotated_image_base64": _img_to_b64(iso["overlay_img"])},
@@ -530,7 +652,7 @@ def run_v2_diagnosis(
 
     # Re-run sharp focus verification strictly on the isolated dominant plant pixels
     fg_ok, fg_code, fg_q = evaluate_image_quality(iso["crop_img"], foreground_mask=iso["mask_crop"], min_short_side=120)
-    if not fg_ok and not is_dried_specimen and not is_dead_specimen and not is_infestation and not is_underwatered_specimen and not is_verified_disease:
+    if not fg_ok and not is_dried_specimen and not is_dead_specimen and not is_infestation and not is_underwatered_specimen and not is_verified_disease and not is_desiccated_bypass:
         return {
             "status": "retake_recommended",
             "grace_code": f"SUBJECT_{fg_code}",
@@ -539,6 +661,9 @@ def run_v2_diagnosis(
             "inference_time_ms": round((time.time() - t0) * 1000.0, 1),
             "status_message": fg_q["reason"],
             "recommendations": fg_q["recommendations"],
+            "dynamic_summary": "",
+            "category_comments": {},
+            "category_visuals": {},
             "species": {"name": "Retake Clearer Photo", "confidence": 0.0, "detected_mode": f"Foreground Quality Check ({fg_code})", "top_candidates": []},
             "diagnosis": {"condition_name": "Plant Surface Unclear", "category": "Image Quality Issue", "is_healthy": True, "confidence": 0.0, "severity": "None"},
             "spots": {"has_spots": False, "spots_count": 0, "infected_area_pct": 0.0, "status_message": fg_q["reason"], "annotated_image_base64": _img_to_b64(iso["overlay_img"])},
@@ -566,42 +691,58 @@ def run_v2_diagnosis(
 
     id_res = identify_dominant_plant(stage2_crops if len(stage2_crops) > 1 else loose_crop, top_k=5)
     if id_res.get("species") == "No Plant Detected" or id_res.get("status") == "NON_PLANT_OOD":
-        recs = [
-            "Point your camera directly at living plant foliage, leaf cluster, or flower.",
-            "Ensure the plant fills at least 35-60% of the photo.",
-            "Avoid framing furniture, beds, walls, clothing, or electronics.",
-        ]
-        msg = "No recognizable botanical structures detected. Please photograph a living plant, leaf, or flower."
-        return {
-            "status": "no_plant",
-            "grace_code": "NO_PLANT_DETECTED",
-            "is_plant": False,
-            "disease_available": False,
-            "inference_time_ms": round((time.time() - t0) * 1000.0, 1),
-            "status_message": msg,
-            "recommendations": recs,
-            "verification_meta": {"is_plant": False, "source": "Stage 2 Botanical Out-of-Distribution Gate"},
-            "species": {"name": "No Plant Detected", "confidence": 0.0, "family": "Non-Plant", "detected_mode": "Stage 2 Botanical Gate", "top_candidates": []},
-            "top_candidates": [],
-            "needs_user_confirmation": False,
-            "diagnosis": {"condition_name": "No Plant Detected", "category": "Non-Plant Subject", "is_healthy": True, "confidence": 0.0, "severity": "None"},
-            "spots": {"has_spots": False, "spots_count": 0, "infected_area_pct": 0.0, "status_message": msg, "annotated_image_base64": prep_b64},
-            "care_guide": {
-                "plant_name": "No Plant Detected",
-                "condition_name": "No Plant Detected",
-                "is_healthy": True,
-                "severity": "None",
-                "category": "Non-Plant Subject",
-                "summary": msg,
-                "immediate_actions": recs,
-                "treatment": {"organic": [], "chemical": []},
-                "prevention": [],
-                "symptoms": [msg],
-                "causes": []
-            },
-            "predictions": [],
-            "preprocessed_image_base64": prep_b64,
-        }
+        if is_desiccated_bypass:
+            id_res = {
+                "species": "Unidentifiable (Severe Desiccation)",
+                "raw_top_species": "Unidentifiable (Severe Desiccation)",
+                "confidence": 0.0,
+                "species_confidence": 0.0,
+                "genus": "None",
+                "family": "Non-Viable Specimen",
+                "candidates": [],
+                "top_candidates": [],
+                "status": "DESICCATED_BYPASS",
+            }
+        else:
+            recs = [
+                "Point your camera directly at living plant foliage, leaf cluster, or flower.",
+                "Ensure the plant fills at least 35-60% of the photo.",
+                "Avoid framing furniture, beds, walls, clothing, or electronics.",
+            ]
+            msg = "No recognizable botanical structures detected. Please photograph a living plant, leaf, or flower."
+            return {
+                "status": "no_plant",
+                "grace_code": "NO_PLANT_DETECTED",
+                "is_plant": False,
+                "disease_available": False,
+                "inference_time_ms": round((time.time() - t0) * 1000.0, 1),
+                "status_message": msg,
+                "recommendations": recs,
+                "verification_meta": {"is_plant": False, "source": "Stage 2 Botanical Out-of-Distribution Gate"},
+                "dynamic_summary": "",
+                "category_comments": {},
+                "category_visuals": {},
+                "species": {"name": "No Plant Detected", "confidence": 0.0, "family": "Non-Plant", "detected_mode": "Stage 2 Botanical Gate", "top_candidates": []},
+                "top_candidates": [],
+                "needs_user_confirmation": False,
+                "diagnosis": {"condition_name": "No Plant Detected", "category": "Non-Plant Subject", "is_healthy": True, "confidence": 0.0, "severity": "None"},
+                "spots": {"has_spots": False, "spots_count": 0, "infected_area_pct": 0.0, "status_message": msg, "annotated_image_base64": prep_b64},
+                "care_guide": {
+                    "plant_name": "No Plant Detected",
+                    "condition_name": "No Plant Detected",
+                    "is_healthy": True,
+                    "severity": "None",
+                    "category": "Non-Plant Subject",
+                    "summary": msg,
+                    "immediate_actions": recs,
+                    "treatment": {"organic": [], "chemical": []},
+                    "prevention": [],
+                    "symptoms": [msg],
+                    "causes": []
+                },
+                "predictions": [],
+                "preprocessed_image_base64": prep_b64,
+            }
 
     top1_conf = float(id_res.get("species_confidence", id_res.get("confidence", 0.0)))
     top_cands = list(id_res.get("candidates", []))
@@ -666,24 +807,37 @@ def run_v2_diagnosis(
     if species_conf > 1.0:
         species_conf /= 100.0
 
+    mask_to_pass = None if (iso.get("is_fallback", False) or (iso.get("mask_crop") is not None and iso["mask_crop"].all())) else iso["mask_crop"]
     path_res = diagnose_surface_condition(
-        iso.get("unmasked_crop_img", iso["crop_img"]),
-        iso["mask_crop"],
+        iso.get("unmasked_crop_img", iso.get("loose_plant_crop", iso["crop_img"])),
+        mask_to_pass,
         plant_family=fam_tax,
         species_name=id_res.get("species", "Botanical Specimen"),
         species_conf=species_conf,
         visual_priors=visual_priors,
-        is_externally_dried=is_dried_specimen,
-        is_externally_dead=is_dead_specimen,
+        is_externally_dried=is_dried_specimen or is_desiccated_bypass,
+        is_externally_dead=is_dead_specimen or is_desiccated_bypass,
         is_externally_underwatered=is_underwatered_specimen,
         verified_pest=verified_pest,
         verified_pathology=verified_pathology,
     )
     primary_cond = path_res["primary_class"]
-    care = SURFACE_CARE_MAP.get(primary_cond, SURFACE_CARE_MAP["Healthy_Foliage"])
+    is_non_viable = bool(path_res.get("is_non_viable", False) or primary_cond == "Abiotic_Non_Viable_Dead_Plant" or is_desiccated_bypass)
+    if is_non_viable:
+        primary_cond = "Abiotic_Non_Viable_Dead_Plant"
+        care = SURFACE_CARE_MAP["Abiotic_Non_Viable_Dead_Plant"]
+        path_res["primary_class"] = "Abiotic_Non_Viable_Dead_Plant"
+        path_res["is_healthy"] = False
+        path_res["super_state"] = "Abiotic_Stress"
+        path_res["affected_area_percent"] = 100.0
+        affected_area_percent = 100.0
+        detections = []
+    else:
+        care = SURFACE_CARE_MAP.get(primary_cond, SURFACE_CARE_MAP["Healthy_Foliage"])
     lesion_info = path_res["lesion_info"]
-    detections = path_res.get("detections", [])
-    affected_area_percent = float(path_res.get("affected_area_percent", 0.0))
+    if not is_non_viable:
+        detections = path_res.get("detections", [])
+        affected_area_percent = float(path_res.get("affected_area_percent", 0.0))
 
     # 6. Stage 4: Symptom-Based Triage & Decoupled Soil Moisture Engine
     sms = soil_moisture_status.lower().strip() if soil_moisture_status else None
@@ -694,7 +848,7 @@ def run_v2_diagnosis(
 
     # Fix 2: Piggyback Whole-Plant Wilting & Dried-Leaf Check from Stage 1A
     has_crispy = any(d["class"] == "crispy_brown_edges" for d in detections)
-    if has_dried_or_crispy_leaves and not has_crispy:
+    if not is_non_viable and has_dried_or_crispy_leaves and not has_crispy:
         crop_w, crop_h = iso.get("unmasked_crop_img", iso["crop_img"]).size
         detections.append({
             "class": "crispy_brown_edges",
@@ -720,7 +874,7 @@ def run_v2_diagnosis(
             affected_area_percent = 8.5
 
     has_wilting = any(d["class"] in ("foliar_wilting_droop", "wilting_drooping") for d in detections)
-    if is_wilting_or_drooping and not has_wilting:
+    if not is_non_viable and is_wilting_or_drooping and not has_wilting:
         crop_w, crop_h = iso.get("unmasked_crop_img", iso["crop_img"]).size
         detections.append({
             "class": "foliar_wilting_droop",
@@ -802,13 +956,17 @@ def run_v2_diagnosis(
             ]
 
     needs_user_soil_check = bool(
-        sms is None
+        not is_non_viable
+        and sms is None
         and not (primary_cond in ("Scale_Insects", "Mealybugs_Cochineal") or path_res.get("surface_stress", {}).get("has_white_colonies") or verified_pest is not None)
         and (has_chlorosis or has_crispy or has_wilting or is_wilting_or_drooping or has_dried_or_crispy_leaves or primary_cond == "Abiotic_Dehydration_Underwatering" or path_res.get("primary_class") == "Abiotic_Dehydration_Underwatering")
     )
 
     # PDI Grade calculation
-    if affected_area_percent == 0.0 or path_res.get("is_healthy", False):
+    if is_non_viable:
+        pdi_grade = 4
+        overall_health_tier = "Severe"
+    elif affected_area_percent == 0.0 or path_res.get("is_healthy", False):
         pdi_grade = 0
         overall_health_tier = "Optimal"
     elif affected_area_percent < 2.0:
@@ -838,33 +996,50 @@ def run_v2_diagnosis(
             "Rust_Fungi_With_Bug_Bites",
         )
     )
-    is_dead = bool((is_dead_specimen or path_res.get("is_dead", False) or primary_cond == "Abiotic_Terminal_Dead_Plant") and not is_pest and not is_verified_disease)
+    is_dead = bool((is_dead_specimen or path_res.get("is_dead", False) or primary_cond in ("Abiotic_Terminal_Dead_Plant", "Abiotic_Non_Viable_Dead_Plant")) and not is_pest and not is_verified_disease)
     is_dried = bool((is_dead or is_dried_specimen or primary_cond == "Abiotic_Severe_Desiccation_Dried_Plant") and not is_pest and not is_verified_disease)
     is_underwatered = bool((is_underwatered_specimen or primary_cond == "Abiotic_Dehydration_Underwatering") and not is_pest and not is_dried and not is_dead and not is_verified_disease)
 
     is_healthy_leaf = primary_cond == "Healthy_Foliage"
 
-    has_bug_bites = bool(
-        ver_meta.get("has_bug_bites_holes", False)
-        or primary_cond in ("Chewing_Pests_Bug_Bites_Holes", "Rust_Fungi_With_Bug_Bites")
-        or path_res["surface_stress"].get("has_optical_bite_holes", False)
-        or any(d["class"] == "chewed_holes_stippling" for d in detections)
-    )
-    if has_bug_bites and (primary_cond == "Healthy_Foliage" or path_res.get("is_healthy", False)):
-        primary_cond = "Chewing_Pests_Bug_Bites_Holes"
-        care = SURFACE_CARE_MAP.get(primary_cond, SURFACE_CARE_MAP["Healthy_Foliage"])
-        path_res["is_healthy"] = False
-        path_res["super_state"] = "Biotic_Pathology"
-        is_healthy_leaf = False
+    if is_non_viable:
+        has_bug_bites = False
+        has_rust = False
+    else:
+        has_bug_bites = bool(
+            ver_meta.get("has_bug_bites_holes", False)
+            or primary_cond in ("Chewing_Pests_Bug_Bites_Holes", "Rust_Fungi_With_Bug_Bites")
+            or path_res["surface_stress"].get("has_optical_bite_holes", False)
+            or any(d["class"] == "chewed_holes_stippling" for d in detections)
+        )
+        if has_bug_bites and (primary_cond == "Healthy_Foliage" or path_res.get("is_healthy", False)):
+            if any(d["class"] == "chewed_holes_stippling" for d in detections):
+                primary_cond = "Chewing_Pests_Bug_Bites_Holes"
+                care = SURFACE_CARE_MAP.get(primary_cond, SURFACE_CARE_MAP["Healthy_Foliage"])
+                path_res["is_healthy"] = False
+                path_res["super_state"] = "Biotic_Pathology"
+                is_healthy_leaf = False
+            else:
+                has_bug_bites = False
 
-    has_rust = bool(
-        ver_meta.get("has_rusting", False)
-        or primary_cond in ("Rust_Fungi", "Rust_Fungi_With_Bug_Bites")
-        or path_res["surface_stress"].get("has_rust_pustules", False)
-    )
+        has_rust = bool(
+            ver_meta.get("has_rusting", False)
+            or primary_cond in ("Rust_Fungi", "Rust_Fungi_With_Bug_Bites")
+            or path_res["surface_stress"].get("has_rust_pustules", False)
+        )
 
     target_species = id_res.get("species") or id_res.get("raw_top_species", "Botanical Specimen")
-    species_name = target_species
+    if is_non_viable:
+        target_species = "Unidentifiable (Severe Desiccation)"
+        species_name = "Unidentifiable (Severe Desiccation)"
+        id_res["species"] = "Unidentifiable (Severe Desiccation)"
+        id_res["raw_top_species"] = "Unidentifiable (Severe Desiccation)"
+        id_res["genus"] = "None"
+        id_res["family"] = "Non-Viable Specimen"
+        needs_user_confirmation = False
+        top_candidates_3 = []
+    else:
+        species_name = target_species
 
     multi_note = (
         f"Detected {iso['instances_count']} plants; focused exclusively on largest foreground plant ({iso['dominant_coverage_pct']}% frame coverage)."
@@ -967,6 +1142,11 @@ def run_v2_diagnosis(
         "affected_area_percent": affected_area_percent,
         "needs_user_soil_check": needs_user_soil_check,
         "detections": detections,
+        "is_non_viable": is_non_viable,
+        "is_desiccated_bypass": is_desiccated_bypass,
+        "dynamic_summary": path_res.get("dynamic_summary", ""),
+        "category_comments": path_res.get("category_comments", {}),
+        "category_visuals": path_res.get("category_visuals", {}),
         "status": "success",
         "grace_code": id_res["status"],
         "is_plant": True,
@@ -982,16 +1162,16 @@ def run_v2_diagnosis(
         },
         "species": {
             "name": species_name,
-            "confidence": round(float(id_res["confidence"]) / 100.0 if float(id_res["confidence"]) > 1.0 else float(id_res["confidence"]), 2),
+            "confidence": 0.0 if is_non_viable else round(float(id_res["confidence"]) / 100.0 if float(id_res["confidence"]) > 1.0 else float(id_res["confidence"]), 2),
             "visual_priors": visual_priors,
             "raw_top_species": id_res.get("raw_top_species"),
             "genus": id_res.get("genus"),
             "family": id_res.get("family"),
             "display_name": id_res.get("species", species_name),
-            "detected_mode": f"CoreTech v2 Ensemble ({id_res['status']})",
+            "detected_mode": "Stage 3 Vitality Gate" if is_non_viable else f"CoreTech v2 Ensemble ({id_res['status']})",
             "top_candidates": top_candidates_3,
-            "reranked_by_vlm": reranked_by_vlm,
-            "vlm_reason": vlm_reason,
+            "reranked_by_vlm": False if is_non_viable else reranked_by_vlm,
+            "vlm_reason": "" if is_non_viable else vlm_reason,
         },
         "top_candidates": top_candidates_3,
         "needs_user_confirmation": needs_user_confirmation,

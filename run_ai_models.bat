@@ -25,6 +25,12 @@ if exist "Plant_Identification\.venv\Scripts\python.exe" (
 ) else if exist ".venv\Scripts\python.exe" (
     set "PYTHON_EXE=%CD%\.venv\Scripts\python.exe"
     echo [*] Detected virtual environment: .venv
+) else if exist "..\AppIntegration\CoreTech\.venv\Scripts\python.exe" (
+    set "PYTHON_EXE=%CD%\..\AppIntegration\CoreTech\.venv\Scripts\python.exe"
+    echo [*] Detected virtual environment: AppIntegration\CoreTech\.venv
+) else if exist "CoreTech\.venv\Scripts\python.exe" (
+    set "PYTHON_EXE=%CD%\CoreTech\.venv\Scripts\python.exe"
+    echo [*] Detected virtual environment: CoreTech\.venv
 )
 
 if "!PYTHON_EXE!"=="" (
@@ -79,5 +85,9 @@ echo.
 if %errorlevel% neq 0 (
     echo.
     echo [!] Server session ended with code %errorlevel%.
-    pause
 )
+echo.
+echo =======================================================================
+echo  Server session ended. Press any key to close this window.
+echo =======================================================================
+pause

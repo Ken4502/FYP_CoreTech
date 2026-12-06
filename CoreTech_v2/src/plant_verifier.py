@@ -218,6 +218,10 @@ def verify_plant_offline(img: Image.Image) -> Tuple[bool, str, Dict[str, Any]]:
         "is_infestation": has_scale_mealy,
         "verified_pest_class": verified_pest_name,
         "has_white_pest_colonies": has_scale_mealy,
+        "top_categories": top_cats if (v_model is not None and v_tf is not None) else [top_cat],
+        "top_scores": top_scores if (v_model is not None and v_tf is not None) else [top_conf],
+        "raw_labels": top_cats if (v_model is not None and v_tf is not None) else [top_cat],
+        "plant_prob": float(botanical_score),
     }
 
     # Rule 1: Featureless / solid blank surface
@@ -492,6 +496,16 @@ def verify_via_gemini(
             "has_dried_or_crispy_leaves": has_dried_or_crispy_leaves,
             "desiccation_status": data.get("desiccation_status", "fresh_living"),
             "reason": reason,
+            "raw_labels": [
+                subject,
+                reason,
+                str(data.get("detected_subject", "")),
+                str(data.get("reason", "")),
+                str(data.get("primary_pathology", "")),
+                str(data.get("water_and_viability", "")),
+                str(data.get("desiccation_status", "")),
+            ] + ([str(x) for x in data.get("labels", [])] if isinstance(data.get("labels"), list) else []),
+            "plant_prob": float(conf) if is_plant else float(data.get("plant_prob", conf if any(kw in subject.lower() for kw in ("plant", "pot", "flora", "leaf")) else 0.0)),
         }
     except Exception as e:
         print(f"[Gemini Verification Warning] Fallback to local offline verifier: {e}")
